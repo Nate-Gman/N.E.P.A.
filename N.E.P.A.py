@@ -12668,6 +12668,8 @@ _NEPA_BOXMON_SOURCE = (
     '        self._ipwhois_url = "https://ipwho.is/{ip}"\n'
     '        self._rate_limiter = TokenBucket(rate=40.0, capacity=45.0)\n'
     '        self._rate_limited_count = 0\n'
+    '        # v561: negative-cache TTL for unresolvable IPs\n'
+    '        self._neg_geo_ttl = 900.0\n'
     '        self._rate_lock = threading.Lock()\n'
     '        self._local_reader = None\n'
     "        db_path = maxmind_db_path or CONFIG.get('geoip_db_path')\n"
@@ -12699,7 +12701,7 @@ _NEPA_BOXMON_SOURCE = (
     "            ttl = CONFIG['geoip_cache_ttl']\n"
     '            for ip, data in raw.items():\n'
     '                if (isinstance(data, dict)\n'
-    "                        and now - data.get('_ts', 0) < ttl):\n"
+    "                        and now - data.get('_ts', 0) < data.get('_ttl', ttl)):\n"
     '                    self.cache[ip] = data\n'
     '        except Exception:\n'
     '            pass\n'
@@ -12852,9 +12854,14 @@ _NEPA_BOXMON_SOURCE = (
     '            return out\n'
     '        pending = []\n'
     '        for ip in ips:\n'
+    '            # v561: LAN/reserved IPs resolve to a local sentinel —\n'
+    '            # they must never reach the rate-limited remote APIs.\n'
+    '            if not _is_public_ip_cached(ip):\n'
+    "                out[ip] = self._neg_geo(ip, 'lan')\n"
+    '                continue\n'
     '            with self.lock:\n'
     '                cached = self.cache.get(ip)\n'
-    "                if cached and time.time() - cached.get('_ts', 0) < CONFIG['geoip_cache_ttl']:\n"
+    "                if cached and time.time() - cached.get('_ts', 0) < cached.get('_ttl', CONFIG['geoip_cache_ttl']):\n"
     '                    out[ip] = cached\n'
     '                    continue\n'
     '            sources = []\n'
@@ -12885,10 +12892,14 @@ _NEPA_BOXMON_SOURCE = (
     '            if batch is None:\n'
     '                # Transport-level failure — fall back to the serial path\n'
     '                # which carries the ipwho.is secondary source.\n'
-    '                for ip in pending:\n'
+    '                for ip in pending[:25]:\n'
     '                    info = self.lookup(ip)\n'
     '                    if info:\n'
     '                        out[ip] = info\n'
+    '                # v561: cap serial fallbacks; the rest get a short\n'
+    '                # negative entry instead of 80 serial API timeouts.\n'
+    '                for _missed in pending[25:]:\n'
+    "                    self._neg_geo(_missed, 'throttled')\n"
     '            else:\n'
     '                for ip, data in batch.items():\n'
     '                    data = self._refine_rdns(ip, data)\n'
@@ -12899,6 +12910,12 @@ _NEPA_BOXMON_SOURCE = (
     '                        self.cache[ip] = data\n'
     '                    self._mark_dirty()\n'
     '                    out[ip] = data\n'
+    '                # v561: pending IPs the batch left unresolved (rate-\n'
+    "                # limited or 'fail' rows) get a short negative entry so\n"
+    '                # they stop cycling through the throttled path.\n'
+    '                for _missed in pending:\n'
+    '                    if _missed not in batch:\n'
+    "                        self._neg_geo(_missed, 'throttled')\n"
     '        return out\n'
     '\n'
     '    def _lookup_ipwhois(self, ip: str) -> Optional[dict]:\n'
@@ -13022,6 +13039,27 @@ _NEPA_BOXMON_SOURCE = (
     "        best['_ts'] = time.time()\n"
     '        return best\n'
     '\n'
+    '    def _neg_geo(self, ip, source):\n'
+    "        \"\"\"v561: sentinel cache entry for IPs that can never resolve\n"
+    '        (non-global LAN/reserved) or failed all sources. Without a\n'
+    '        cached miss, unresolvable IPs re-hit the rate-limited API every\n'
+    "        scan — the runaway \"GeoIP rate limited\" counter in live logs.\"\"\"\n"
+    "        lan = source == 'lan'\n"
+    "        e = {'status': 'success' if lan else 'fail',\n"
+    "             'country': 'LAN' if lan else '??',\n"
+    "             'countryCode': 'LAN' if lan else '??',\n"
+    "             'city': '', 'regionName': '',\n"
+    "             'org': 'LAN' if lan else 'Unknown',\n"
+    "             'isp': 'LAN' if lan else 'Unknown',\n"
+    "             'as': '', 'lat': 0.0, 'lon': 0.0, 'timezone': '',\n"
+    "             '_ts': time.time(), '_source': source, '_weight': 0,\n"
+    "             '_ttl': (CONFIG['geoip_cache_ttl'] if lan\n"
+    '                      else self._neg_geo_ttl)}\n'
+    '        with self.lock:\n'
+    '            self.cache[ip] = e\n'
+    '        self._mark_dirty()\n'
+    '        return e\n'
+    '\n'
     '    def lookup(self, ip: str) -> Optional[dict]:\n'
     "        if not CONFIG.get('geoip_enabled', True):\n"
     '            return None\n'
@@ -13033,8 +13071,14 @@ _NEPA_BOXMON_SOURCE = (
     '            GeoIPCache._PRIVACY_WARNED = True\n'
     '        with self.lock:\n'
     '            cached = self.cache.get(ip)\n'
-    "            if cached and time.time() - cached.get('_ts', 0) < CONFIG['geoip_cache_ttl']:\n"
+    "            if cached and time.time() - cached.get('_ts', 0) < cached.get('_ttl', CONFIG['geoip_cache_ttl']):\n"
     '                return cached\n'
+    '\n'
+    '        # v561: never send non-global IPs (LAN/reserved/loopback) to\n'
+    '        # remote GeoIP APIs — they can never resolve and were the bulk\n'
+    '        # of the throttled-lookup spam (re-attempted every scan cycle).\n'
+    '        if not _is_public_ip_cached(ip):\n'
+    "            return self._neg_geo(ip, 'lan')\n"
     '\n'
     '        # Collect results from all available sources\n'
     '        # 1. Hardcoded IP-prefix database (weight=4, highest priority, no network)\n'
@@ -13065,6 +13109,9 @@ _NEPA_BOXMON_SOURCE = (
     '            pass\n'
     '\n'
     '        if not sources:\n'
+    '            # v561: remember the miss (short TTL) so the same IP is\n'
+    '            # not re-attempted every scan while sources stay empty.\n'
+    "            self._neg_geo(ip, 'none')\n"
     '            return None\n'
     '\n'
     '        # Fuse sources into consensus\n'
@@ -13089,7 +13136,7 @@ _NEPA_BOXMON_SOURCE = (
     '        # Fast path: check cache first without full lookup overhead\n'
     '        with self.lock:\n'
     '            cached = self.cache.get(ip)\n'
-    "            if cached and time.time() - cached.get('_ts', 0) < CONFIG['geoip_cache_ttl']:\n"
+    "            if cached and time.time() - cached.get('_ts', 0) < cached.get('_ttl', CONFIG['geoip_cache_ttl']):\n"
     "                return cached.get('countryCode', '??')\n"
     '        info = self.lookup(ip)\n'
     "        return info.get('countryCode', '??') if info else '??'\n"
@@ -13097,7 +13144,7 @@ _NEPA_BOXMON_SOURCE = (
     '    def get_org(self, ip: str) -> str:\n'
     '        with self.lock:\n'
     '            cached = self.cache.get(ip)\n'
-    "            if cached and time.time() - cached.get('_ts', 0) < CONFIG['geoip_cache_ttl']:\n"
+    "            if cached and time.time() - cached.get('_ts', 0) < cached.get('_ttl', CONFIG['geoip_cache_ttl']):\n"
     "                return cached.get('org', 'Unknown')\n"
     '        info = self.lookup(ip)\n'
     "        return info.get('org', 'Unknown') if info else 'Unknown'\n"
@@ -13119,7 +13166,7 @@ _NEPA_BOXMON_SOURCE = (
     '        calls. Returns None if not cached or expired."""\n'
     '        with self.lock:\n'
     '            cached = self.cache.get(ip)\n'
-    "            if cached and time.time() - cached.get('_ts', 0) < CONFIG['geoip_cache_ttl']:\n"
+    "            if cached and time.time() - cached.get('_ts', 0) < cached.get('_ttl', CONFIG['geoip_cache_ttl']):\n"
     '                return cached\n'
     '        return None\n'
     '\n'
@@ -60873,7 +60920,7 @@ class WorldReconstructionEngine:
             log.warning(f"[EXPORT] PLY export failed: {e}")
             return None, 0
 
-    def maybe_export_ply(self, min_interval_s=30.0):
+    def maybe_export_ply(self, min_interval_s=120.0):
         """Throttled auto-export of the world scan to PLY (default once per 30 s) so a current
         'scan to graphics programs' file always exists on disk, like the auto session recorder.
         Returns (path, n_points) when it writes this call, else (None, 0)."""
@@ -149877,9 +149924,10 @@ class RouterCSICapture:
         # Always include gateway even if not in ARP cache yet
         if self.gateway_ip and self.gateway_ip not in found:
             found[self.gateway_ip] = "unknown"
+        _changed = found != self._arp_table
         self._arp_table = found
         self._arp_last_scan = time.time()
-        if found:
+        if found and _changed:   # v561: log only when the table actually changed
             log.info(f"[RouterCSI] ARP scan: {len(found)} LAN hosts discovered — {list(found.keys())[:8]}")
 
     def _multi_host_rssi_sweep(self) -> list:
@@ -149888,8 +149936,8 @@ class RouterCSICapture:
         Used to synthesise multi-AP CSI for spatial diversity.
         """
         results = []
-        # Refresh ARP every 30 s
-        if time.time() - self._arp_last_scan > 8.0:   # Pass 26: faster live refresh
+        # Refresh ARP every 60 s (v561: was 8 s — identical table every cycle)
+        if time.time() - self._arp_last_scan > 60.0:   # v561: LAN tables drift on a minutes timescale
             self._scan_arp_table()
         host_ips = list(self._arp_table.keys())
         # Per-interface RSSI is the same for all hosts on the same AP. Do NOT
@@ -150837,7 +150885,17 @@ class HighGHzSpectrumAnalyzer:
         with self._lock:
             self._last_survey = survey
         n_real = sum(1 for v in survey.values() if v.get("real"))
-        log.info(f"[Spectrum] sweep complete — {n_real}/{len(survey)} bands real-measured")
+        # v561: an all-estimated sweep is the steady no-hardware state —
+        # log it once, then keep it at debug instead of every interval.
+        if n_real:
+            self._sweep_empty_logged = False
+            log.info(f"[Spectrum] sweep complete — {n_real}/{len(survey)} bands real-measured")
+        elif not getattr(self, "_sweep_empty_logged", False):
+            self._sweep_empty_logged = True
+            log.info(f"[Spectrum] sweep complete — {n_real}/{len(survey)} bands real-measured "
+                     "(no SDR — further empty sweeps at debug level)")
+        else:
+            log.debug(f"[Spectrum] sweep complete — {n_real}/{len(survey)} bands real-measured")
         return survey
 
     def summary_lines(self):
@@ -265259,7 +265317,7 @@ class MultiAgentWirelessBCIFuser:
                                           self.world_recon.maybe_export_ply,
                                           min_interval_s=30.0)
                     else:
-                        self.world_recon.maybe_export_ply(min_interval_s=30.0)
+                        self.world_recon.maybe_export_ply(min_interval_s=120.0)
                 except Exception:
                     pass
                 pp["recon_ply_path"]   = getattr(self.world_recon, "_last_ply_path", "") or ""
@@ -267550,7 +267608,13 @@ class MultiAgentWirelessBCIFuser:
                         _rec.save_frame((np.clip(_img, 0, 1) * 255).astype(np.uint8))
                 except Exception as _re:
                     log.debug(f"[RECORD] splat frame skip: {_re}")
-            if _fc - self._spectrum_last_frame >= self._spectrum_interval:
+            # v561: with no SDR attached a sweep can only produce
+            # [ESTIMATED] bands — back the cadence off ~10 s -> ~60 s so
+            # the no-hardware path stops re-deriving identical estimates.
+            _spec_iv = self._spectrum_interval
+            if getattr(self.spectrum, 'sdr_tool', None) is None:
+                _spec_iv *= 6
+            if _fc - self._spectrum_last_frame >= _spec_iv:
                 self._spectrum_last_frame = _fc
                 try:
                     _survey_sched = getattr(self, "_realtime_scheduler", None)
@@ -267684,7 +267748,7 @@ class MultiAgentWirelessBCIFuser:
                 # List 2.9: auto-export clinical report every 60s.
                 # Fixed rolling filename so a 24/7 run overwrites one file instead of
                 # accumulating ~1440 timestamped reports per day.
-                if time.time() - last_report >= 60:
+                if time.time() - last_report >= 300:
                     _report_sched = getattr(self, "_realtime_scheduler", None)
                     if _report_sched is not None:
                         _report_sched.submit("clinical-report", export_clinical_report,
@@ -268393,6 +268457,22 @@ class MultiAgentWirelessBCIFuser:
         self._dyn_groups = None
         self._dyn_groups_len = -1
         self._pa_ready = True
+
+        # v561: pre-warm the first draw of every dynamic artist. The first
+        # matplotlib Text draw can trigger a lazy font-manager scan that used
+        # to land on a live composite frame (observed ax_img_voxel:Text
+        # 4.6 s inside one composite). Drawing each artist once here moves
+        # that one-time cost into panel setup where a stall is invisible.
+        try:
+            _wr0 = self.fig.canvas.get_renderer()
+            for _wax, _wa in dyn:
+                try:
+                    if _wa.get_visible():
+                        _wa.draw(_wr0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         # v555: LIVE pill - one clickable return-to-live button per
         # replay-capable panel. Appended AFTER the rep_* overlays in dyn
