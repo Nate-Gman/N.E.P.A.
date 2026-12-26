@@ -246,6 +246,56 @@ Defects found and fixed:
 
 Result: 34 pop-out launches opened and closed cleanly, 79 buttons route to in-window actions (still exercised), 1 late-closing pop-out (`instrbus` ignores WM_CLOSE while its first draw blocks the GIL), zero Tcl noise, zero fatal errors, memory stable ~1.6 GB under open/close churn. Residual cosmetic noise: a matplotlib `TimerTk` orphan line on some closes; Open3D PoissonRecon "bad average roots" numerical warnings (harmless).
 
+### 3.10 Scroll-back replay: LIVE-return pills and glitch fixes (v555)
+
+Every scroll-back panel on the dashboard (`phist` JPEG ring: 3d/heat/vit/bci/diag; `imhist` frame ring: amp/holo/vox/comp; delayed-live windows: waterfall + doppler spectrogram — 11 surfaces) got stuck in replay once wheeled back: offsets could only return one wheel notch at a time (~6 frames), so a pinned offset showed `<< REPLAY -885s` with no way back to live. Defects found and fixed:
+
+- **No return-to-live UI** — a gold `▶ LIVE` pill now renders at a replaying panel's top-right (`_livebtn_make`/`_livebtn_sync`/`_on_dash_click`); a **double-click** anywhere on the panel also jumps to live (`_jump_panel_live`). Pills are appended after the `rep_*` overlays in dyn order (zorder 10001) and self-heal after an axes `cla()`.
+- **Recording froze during replay** — `if not any(_phist_off.values())` paused the ring while any offset was active, so frozen timestamps aged forever (`-885s` runaway). The ring now records continuously; offsets index from the newest entry (delayed-live semantics).
+- **Per-frame flicker** — `_phist_apply` re-decoded the JPEG + `set_data` every frame, churning the axes content signature → full re-composite every frame. A decode cache keyed `(offset, ts, age_sec, span)` re-renders ~1×/sec.
+- **"Filler image" look** — two causes: replay snapshots were JPEG quality 55 (now 72), and the doppler `Enlace estable` annotation described *live* flatness while a *past* frame showed (annotation now hidden during replay).
+- **Axes3D pill** — `ax3d.text()` needs 3-D coords, so the 3D panel's pill silently never existed; it is now a figure Text parented to `ax3d.transAxes` (cla()-proof, draws above `rep_3d`).
+- **Hitbox** — `Text.contains()` covers glyphs only; clicks get an expanded-rect fallback. `_jump_panel_live` skips work + logging when nothing was in replay.
+- **Transition audit** — `[UI] LIVE pill <key>: shown/hidden` + `[UI] LIVE: replay cleared on <key>` log lines record enter/exit (one per state change).
+
+Verified live (own instrumented instance): wheel-up on heat/dop/wf/3d → `pill <k>: shown` in the log + gold pill rendered → single click on the pill or double-click on the panel → `replay cleared on <k>` + pill hidden → live feed resumes. Pop-out windows (`DetailTabWindow`) use a separate identity-anchored registry rail with scrollbar + `End`=live — unchanged.
+
+### 3.11 Manual-blit draw-order audit (v556)
+
+`_composite_frame` draws each axes' dyn artists in **append order** (`artist.draw(renderer)`), not mpl zorder. Two inversions were making content invisible on every fast frame:
+
+- **`ax_heatmap`**: the opaque `hm_bars` PolyCollection was appended *after* `hm_snap` (the amplitude line) and the PIL overlay → pink bars painted over the line and the "uniform subcarrier field" caption ~always; the line only surfaced on rare full `ax.draw()` paths. Reordered bars → line → overlay.
+- **`ax_img_voxel`**: `vox_im` was appended *after* the 4 blob ellipses and `vox_rings` → image covered them. Reordered image → rings/ellipses → rx/gt scatter → overlay.
+- **Latent**: `_pa_ensure` rebuilt `self._dyn` after `cla()` without resetting `_dyn_groups`/`_dyn_groups_len` — a same-length rebuild would keep drawing dead artist objects (groups only rebuild on length change). Now resets both.
+
+All 18 dyn append sites audited; the other 8 axes were already correctly ordered (image → lines → text → scrollbar → rep_* → pill). Verified live: continuous cyan line across the heatmap's pink bars, 98% column coverage.
+
+### 3.12 Missing X/Y ticks and axis labels (v557)
+
+All 2-D dashboard panels rendered titles but no tick marks, tick values, axis labels, or spines. Root cause: the pre-data INITIALIZING path calls `cla()` + `axis('off')` on every 2-D axes; `cla()` resets `axison` but the explicit `axis('off')` persists, and `_pa_ensure` never re-enabled it. `axison=False` suppresses all axis furniture (titles render regardless — which is why only titles survived). The 3-D panel kept ticks because its init branch never calls `axis('off')`. Fix: `set_axis_on()` inside `_static_deco` (covers six panels) + holo/voxel; `ax_bci`/`ax_diag` stay axis-off intentionally (own gauges / full-bleed text bitmap). `_hm_ylim` was also added to `_static_sig` so a y-scale change recaptures the frozen background instead of leaving stale tick values. Verified live: heatmap shows 0.00–0.30 y-ticks + 0–60 x-ticks, waterfall shows the "Subcarrier" y-label + values.
+
+### 3.13 GPU world field unreadable + stale-black window (v558)
+
+The measured voxel field in "N.E.P.A. — 3D WORLD (GPU)" rendered as a massive dark-purple voxelated mass, off-centre and clipped. Root causes: (1) the field was drawn as a single `threshold(0.45*max)` surface at uniform opacity — everything below the cutoff dropped, interior structure invisible; (2) `_pv_frame_home` used a fixed offset from grid centre, so an off-centre measured extent rendered clipped; (3) the auto-expand counted the FIRST sight of far-shell content as "growth" and yanked the camera out on every open, shrinking the field to a speck; (4) on some boots the GL framebuffer stayed black until any scene rebuild re-uploaded actor state — a converged field produces a stable fingerprint, so no rebuild ever came (pressing `v` revived it instantly).
+
+Fixes: the field now renders as **nested iso-shells** — `grid.threshold()` at (0.16/0.40/0.70)·vmax with opacity (0.14/0.30/0.85) and per-shell `clim`, so the faint halo, mid layer and bright core are all visible at once (a `pyvista add_volume` volumetric path was tried first but rendered a black box on this driver's GL context across all mappers — plain mesh iso-shells are deterministic and still 100% measured data). Framing fits the measured bounding box (`_pv_field_cen`/`_pv_field_ext`) with halo margin instead of a fixed offset. Auto-expand now baselines on first sight and only fires on genuine new reach (>8%); the first build frames the field, with V/1–5 reaching the shell. The fingerprint gate rebuilds every ~8 s even when unchanged and bypasses the shared draw-slot after 15 s of starvation, so the window self-heals under boot load. Verified live: window opens on a readable layered field, `VIEW FAR | 77 far objects` intact.
+
+### 3.14 Far map honesty + the black-window root cause (v559)
+
+The GPU world's FAR view previously read as a squished constellation: the distance ceiling `_FAR_MAX_M` (3.2 Mly) sat below the deepest catalog object (M87, 53 Mly), so every deep-sky object past the ceiling clamped to an identical outer radius — M81, M51, M64, M101, M104 and M87 literally stacked — and the sky engine silently dropped every below-horizon object, so half the real catalog was absent.
+
+The far map is now an honest powers-of-ten layout: the log-radial ceiling adapts to the actual deepest object (nothing ever clamps; radius is strictly monotone in true distance), faint labelled ruler rings mark every populated distance decade, and below-horizon catalog objects render as a dimmed group (real positions, honestly marked) instead of vanishing. Labels prioritize brightest-by-magnitude with a 96-label budget, so stars carry names. HUD reports `VIEW FAR | N far objects (M below-horizon dim) | log-radial TRUE-ORDER | decade rings`. `r` re-frames whichever map is active (field or shell).
+
+Separately, the intermittent pure-black GPU window was finally root-caused: **timer-driven `Render()` calls draw to a back buffer that never swaps on this GL driver — only renders dispatched inside VTK's Win32 WndProc (WM_PAINT, real input) present to screen.** Instrumentation showed healthy rebuilds, correct camera state, and zero exceptions on a black window; a synthetic `SendMessageW(WM_PAINT)` presents it instantly while posted key events do not. The fix nudges a real paint (`InvalidateRect` + `SendMessageW WM_PAINT` on the render HWND) every ~4 s from `_pv_tick`, which also keeps idle frames live. Rebuild/tick exceptions — previously swallowed to `log.debug` (filtered) — now log at warning level.
+
+---
+
+### 3.15 Real-CSI ingest routing fixed (v560)
+
+The body-sensing stack (ESP32/Nexmon CSI ingest, micro-Doppler, CSI vitals, pose/person detection) existed end-to-end but three bugs silently downgraded real CSI streams to the `netsh_wlan` fallback: `CSI_DATA` text frames were parsed as int16 garbage by the nexmon reader, an async slow-probe stomped the method label every ~10th frame, and per-frame polling overwrote it to `netsh_wlan` on every empty-packet poll. All three are fixed — UDP-sourced CSI now holds its real method (`esp32_udp`/`nexmon_udp`/`espectre_stream`) for the life of the stream. Verified live: real-format ESP32 frames flip the dashboard to `REAL RF ... via esp32_udp · REAL vitals/pose/BCI (CSI sensor)` with the breathing band resolved in Micro-Doppler. A stock Windows WiFi driver physically cannot emit per-subcarrier CSI — real CSI needs an ESP32-CSI node, Nexmon radio, or mmWave radar attached to the already-listening UDP lanes (:5500/:6969).
+
+---
+
 ---
 
 ## 4. Rendering stack in detail
