@@ -61966,7 +61966,13 @@ class World3DViewer:
                     continue
         # Auto-expand: when sensory reach grows (new instrument / farther contact),
         # widen the follow-camera span ONCE to cover the new shell — never shrinks.
-        if _foff_max > getattr(self, "_expanded_to", 0.0):
+        # v558b: first sight of far content sets the BASELINE, not an expansion —
+        # the viewer used to open fully zoomed out to the sky shell every time,
+        # shrinking the measured field to a speck.
+        _exp0 = getattr(self, "_expanded_to", 0.0)
+        if _exp0 <= 0.0:
+            self._expanded_to = _foff_max
+        elif _foff_max > _exp0 * 1.08:
             self._expanded_to = _foff_max
             if self.follow_cam:
                 self.view_span = min(self._span_cap(), max(self.view_span, _foff_max * 2.2))
@@ -62503,18 +62509,32 @@ class World3DViewer:
         for key, dk, kind in (("sky_visible", "dist_ly", "star"),
                               ("sky_solar", "dist_au", "solar"),
                               ("sky_deepsky", "dist_ly", "deepsky")):
-            for o in (pp.get(key) or [])[:160]:
+            for o in (pp.get(key) or [])[:220]:
                 try:
                     d = float(o.get(dk) or 0.0)
                     dm = d * (9.4607e15 if dk == "dist_ly" else 1.496e11)
                     if dm <= 0 or float(o.get("alt_deg", -90)) < -1.0:
                         continue
                     items.append({"name": str(o.get("name", "?")), "kind": kind,
-                                  "dist_m": dm,
+                                  "dist_m": dm, "mag": o.get("mag"),
                                   "az_deg": float(o.get("az_deg", 0.0)),
                                   "alt_deg": float(o.get("alt_deg", 0.0))})
                 except Exception:
                     continue
+        # v559: below-horizon catalog objects — REAL, rendered dimmed instead
+        # of dropped (the world map used to lose half the sky entirely).
+        for o in (pp.get("sky_below") or [])[:320]:
+            try:
+                dm = float(o.get("dist_m") or 0.0)
+                if dm <= 0:
+                    continue
+                items.append({"name": str(o.get("name", "?")),
+                              "kind": str(o.get("kind", "star")),
+                              "dist_m": dm, "mag": o.get("mag"), "dim": True,
+                              "az_deg": float(o.get("az_deg", 0.0)),
+                              "alt_deg": float(o.get("alt_deg", 0.0))})
+            except Exception:
+                continue
         # Satellites: real TLE lat/lon/alt -> topocentric az/el/range vs node fix
         try:
             pm = (snap.get("planet_map") if snap else None) or {}
@@ -62532,15 +62552,14 @@ class World3DViewer:
                     sats = get() or []
                 except Exception:
                     sats = []
-                for s in sats[:48]:
+                for s in sats[:64]:
                     try:
                         az, el, rng = self._topo_from_geo(
                             float(s["lat"]), float(s["lon"]),
                             float(s.get("alt_km", 0.0)) * 1000.0, nlat, nlon)
-                        if el < -2.0:
-                            continue   # below horizon — not actually visible
                         items.append({"name": str(s.get("name", s.get("prn", "?"))),
                                       "kind": kind, "dist_m": rng,
+                                      "dim": el < -2.0,   # below horizon -> dimmed
                                       "az_deg": az, "alt_deg": el})
                     except Exception:
                         continue
@@ -62579,14 +62598,19 @@ class World3DViewer:
             return k in ("sat", "gnss", "rf_ring")
         return False
 
-    def _far_off(self, dist_m):
+    def _far_off(self, dist_m, hi_log=None):
         """Log-compressed display offset (voxels) from world centre for a true
         distance in metres. Local 8 m core stays true-scale; everything beyond
-        compresses logarithmically onto the outer shell — labels carry truth."""
+        compresses logarithmically — radial position is strictly MONOTONE in
+        true distance (ordering is never wrong; labels + decade rings carry
+        the absolute scale). v559: hi_log is the caller's data-adaptive
+        ceiling — objects past the old fixed _FAR_MAX_M no longer clamp onto
+        one shell (every galaxy past ~3.2 Mly stacked at t=1.0)."""
         import math as _m
-        R = float(VOXEL_RES); F = R * 8.0
-        lo = _m.log10(max(SCENE_RANGE_M, 1.0)); hi = _m.log10(self._FAR_MAX_M)
-        t = (_m.log10(max(float(dist_m), 1.0)) - lo) / (hi - lo)
+        R = float(VOXEL_RES); F = R * 10.0
+        lo = _m.log10(max(SCENE_RANGE_M, 1.0))
+        hi = float(hi_log) if hi_log else _m.log10(self._FAR_MAX_M)
+        t = (_m.log10(max(float(dist_m), 1.0)) - lo) / max(hi - lo, 1e-9)
         t = min(1.0, max(0.05, t))
         return R * 0.75 + t * (F - R * 0.75)
 
@@ -63106,11 +63130,20 @@ class World3DViewer:
         _R = float(VOXEL_RES)
         _cen = np.array([_R * 0.5, _R * 0.5, _R * 0.5], dtype=float)
         if far:
-            _F = _R * 8.0
+            _F = _R * 10.0    # v559: matches _far_off's widened shell
             self.cam = _cen + np.array([_F * 1.5, -_F * 1.5, _F * 1.2],
                                        dtype=float)
         else:
-            self.cam = np.array([_R * 0.5, -_R * 0.8, _R * 0.6], dtype=float)
+            # v558: fit the camera to the MEASURED field extent (bbox of real
+            # structure), not a fixed offset from grid centre — an off-centre
+            # or compact field rendered clipped/massive under the old offset.
+            _cen = np.asarray(getattr(self, "_pv_field_cen", _cen), dtype=float)
+            _ext = float(getattr(self, "_pv_field_ext", _R))
+            # halo margin: the volume's faint tail extends past the >0.12*max
+            # bbox — 2.6x keeps the whole glow inside the frame
+            _d = max(_ext * 2.6, _R * 1.5)
+            self.cam = _cen + np.array([_d * 0.58, -_d, _d * 0.40],
+                                       dtype=float)
         _d = _cen - self.cam
         self.yaw = float(np.degrees(np.arctan2(_d[1], _d[0])))
         self.pitch = float(np.degrees(np.arctan2(_d[2], np.hypot(_d[0], _d[1]))))
@@ -63131,6 +63164,9 @@ class World3DViewer:
                 except Exception:
                     pass
             k = (k or "").lower()
+            if k:
+                self._pv_cam_user = True   # v559b: user is driving — stop the
+                                           # boot-time periodic camera re-assert
             ry, rp = np.radians(self.yaw), np.radians(self.pitch)
             fwd = np.array([np.cos(rp) * np.cos(ry), np.cos(rp) * np.sin(ry),
                             np.sin(rp)])
@@ -63154,7 +63190,8 @@ class World3DViewer:
             elif k == ".":   self.roll = getattr(self, "roll", 0.0) + _ls
             elif k == "r":
                 self.roll = 0.0
-                self._pv_frame_home()
+                self._pv_frame_home(
+                    far=(getattr(self, "_last_fmode", "") == "FAR"))
             elif k == "z":
                 # v545: track logical zoom so movement speed follows it
                 self.view_span = max(self._MIN_SPAN, self.view_span * 0.78)
@@ -63352,6 +63389,19 @@ class World3DViewer:
                 return
             self._pv_force_freetype()    # v535: verifier/off-screen path too
             self._pv_poll_keys()
+            # v559b: adopt a user mouse-orbit EVERY tick (was only detected on
+            # the next keypress) and mark the camera user-owned — the periodic
+            # boot-time camera re-assert below must never fight real input.
+            try:
+                _ap = getattr(self, "_pv_cam_applied", None)
+                if _ap is not None:
+                    _cp0 = np.asarray(self._pv_plotter.camera_position[0],
+                                      dtype=float)
+                    if not np.allclose(_cp0, _ap, atol=1e-4):
+                        self._pv_sync_from_vtk()
+                        self._pv_cam_user = True
+            except Exception:
+                pass
             if getattr(self, "_pv_cam_dirty", False):
                 self._pv_apply_cam()
                 self._pv_cam_dirty = False
@@ -63374,6 +63424,25 @@ class World3DViewer:
                 pass
             self._pv_refresh()
             self._pv_rail_update()      # v538: rail text + button caption each tick
+            # v559d/e/f: PRESENT NUDGE — on this driver a Render() issued
+            # outside VTK's WndProc dispatch draws but never reaches the
+            # screen (black window until ANY native input event is dispatched;
+            # verified: posted/sent WM_KEYDOWN does NOT revive,
+            # SendMessageW(WM_PAINT) DOES — vtkWin32Proc::OnPaint->Render() is
+            # the only presenting path). Invalidate+UpdateWindow every ~4 s
+            # keeps the presented frame LIVE even when the user is idle.
+            try:
+                _tn = time.time()
+                if _tn - getattr(self, "_pv_nudge_t", 0.0) > 4.0:
+                    self._pv_nudge_t = _tn
+                    import ctypes as _ct
+                    _h = self._pv_hwnd()
+                    if _h:
+                        _u32 = _ct.windll.user32
+                        _u32.InvalidateRect(_ct.c_void_p(_h), None, 0)
+                        _u32.UpdateWindow(_ct.c_void_p(_h))
+            except Exception:
+                pass
             try:
                 # documented pump for show(interactive_update=True): drains the
                 # message queue + renders at the interactor's own rate cap —
@@ -63386,7 +63455,7 @@ class World3DViewer:
             except Exception:
                 pass
         except Exception as _ex:
-            log.debug(f"[WORLD3D] pv refresh: {_ex}")
+            log.warning(f"[WORLD3D] pv tick EX: {_ex}")   # v559c dbg
         finally:
             self._pv_tick_busy = False
 
@@ -63395,10 +63464,27 @@ class World3DViewer:
         (~0.65 s) + shared-draw-budgeted + fingerprint-gated; on the first real
         build the camera is framed on the content — the v531 black-void fix."""
         _now = time.time()
+        # v559c dbg: heartbeat — what gate fired, why no build
+        if _now - getattr(self, "_pv_dbg_t", 0.0) > 10.0:
+            self._pv_dbg_t = _now
+            try:
+                _vg0 = getattr(self.fuser, "_world_snapshot", None)
+                _has = bool(isinstance(_vg0, dict) and
+                            (_vg0.get("fused_voxel") is not None
+                             or _vg0.get("voxel") is not None))
+                log.debug(
+                    f"[PVDBG] t={_now:.0f} built={getattr(self, '_pv_last_build_t', 0.0):.0f} "
+                    f"fsig={'y' if getattr(self, '_pv_sig', None) else 'n'} "
+                    f"snap_voxel={_has} framed={getattr(self, '_pv_framed', False)} "
+                    f"cam={np.round(getattr(self, 'cam', [0,0,0]),1).tolist()} "
+                    f"campos={np.round(np.asarray(self._pv_plotter.camera_position[0]),1).tolist()}")
+            except Exception as _e:
+                log.debug(f"[PVDBG] hb fail {_e}")
         if _now < getattr(self, "_pv_next_build", 0.0):
             return
         try:
-            if not _nepa_gui_draw_slot(0.30):
+            _starved = _now - getattr(self, "_pv_last_build_t", 0.0) > 15.0
+            if not _starved and not _nepa_gui_draw_slot(0.30):
                 return                    # let the shared pump breathe first
         except NameError:
             pass
@@ -63433,9 +63519,15 @@ class World3DViewer:
                              (getattr(self, "_focus", None) or {}).get("name"))
         except Exception:
             _fsig = None
-        if _fsig is not None and _fsig == getattr(self, "_pv_sig", None):
+        # v558g: rebuild on fingerprint change OR every ~8 s — a converged
+        # field produces a stable fsig, and on some boots the GL framebuffer
+        # ends up stale/black until a rebuild re-uploads actor state.
+        if (_fsig is not None
+                and _fsig == getattr(self, "_pv_sig", None)
+                and _now - getattr(self, "_pv_last_build_t", 0.0) < 8.0):
             return
         self._pv_sig = _fsig
+        self._pv_last_build_t = _now
         try:
             _dd = globals().get("_nepa_gui_draw_done")
             if _dd is not None:
@@ -63450,12 +63542,36 @@ class World3DViewer:
             self._pv_beacons = []
             grid = _pv.ImageData(dimensions=np.array(vg.shape) + 1)
             grid.cell_data["intensity"] = vg.flatten(order="F")
-            thr = 0.45 * (float(vg.max()) + 1e-9)
-            vol = grid.threshold(thr, scalars="intensity")
-            if vol.n_cells > 0:
-                self._pv_plotter.add_mesh(vol, cmap="inferno", opacity=0.6,
-                                          scalars="intensity", render=False)
-            else:
+            _vmax = float(vg.max()) + 1e-9
+            # v558: cache the MEASURED extent so home/'r' frames the real
+            # content (an off-centre field used to render clipped/massive).
+            try:
+                _nz = np.argwhere(vg > 0.12 * _vmax)
+                if len(_nz):
+                    _lo, _hi = _nz.min(0), _nz.max(0)
+                    self._pv_field_cen = (_lo + _hi) * 0.5 + 0.5
+                    self._pv_field_ext = float(max(_hi - _lo)) + 1.0
+            except Exception:
+                pass
+            # v558: NESTED ISO-SHELLS — three thresholds so every measured
+            # layer contributes (faint halo -> mid -> near-opaque core), each
+            # clim-mapped over its own range for real contrast. Replaces the
+            # single 0.45*max surface that read as a dark purple blob, and the
+            # add_volume path that rendered a black box on this GL driver.
+            # 100% real data — shells are all measured isosurfaces.
+            _vol_done = False
+            for _f, _op in ((0.16, 0.14), (0.40, 0.30), (0.70, 0.85)):
+                try:
+                    _sh = grid.threshold(_f * _vmax, scalars="intensity")
+                    if _sh.n_cells > 0:
+                        self._pv_plotter.add_mesh(
+                            _sh, cmap="inferno", opacity=_op,
+                            scalars="intensity",
+                            clim=(_f * _vmax, _vmax), render=False)
+                        _vol_done = True
+                except Exception:
+                    pass
+            if not _vol_done:
                 # no measured voxels yet — still render the room frame so the
                 # window visibly shows space rather than a dead black void
                 try:
@@ -63478,57 +63594,129 @@ class World3DViewer:
             _R = float(VOXEL_RES)    # _far_visible but are never drawn — only
                                      # real shell geometry justifies pulling back
             if _fmode in ("NEAR", "FAR") and _far:
+                import math as _mm
                 _cen = np.array([_R * 0.5, _R * 0.5, _R * 0.5], dtype=float)
                 _fc = {"star": "#cfe8ff", "solar": "#ffd76a", "deepsky": "#ff9df5",
                        "sat": "#7be0ff", "gnss": "#9dffb0", "rf_ring": "#ff6688"}
-                _lbls, _pts, _fo = [], [], 0.0
+                _lbls, _pts, _fo, _ndim = [], [], 0.0, 0
                 _by_kind = {}
-                for _it in _far[:420]:
+                _lbl_pri = []      # (prio, mag, point, text, dim)
+                _fmax = max((float(i.get("dist_m", 0)) for i in _far), default=0.0)
+                _hi_log = _mm.log10(max(self._FAR_MAX_M, _fmax,
+                                        SCENE_RANGE_M * 10.0))
+                for _it in _far[:640]:
                     try:
                         if _it.get("az_deg") is None:
                             continue
                         _dm = float(_it["dist_m"])
-                        _off = self._far_off(_dm); _fo = max(_fo, _off)
+                        _off = self._far_off(_dm, _hi_log); _fo = max(_fo, _off)
                         _az = np.radians(float(_it["az_deg"]))
                         _el = np.radians(float(_it["alt_deg"]))
                         _ce = np.cos(_el)
                         _dir = np.array([_ce * np.sin(_az), _ce * np.cos(_az), np.sin(_el)])
                         _p = _cen + _dir * (_off - _R * 0.5)
                         _pts.append(tuple(_p))
-                        if _it["kind"] in ("solar", "sat", "gnss", "deepsky"):
-                            _lbls.append(f"{_it['name']} {self._fmt_m(_dm)}")
-                        else:
-                            _lbls.append("")
-                        _by_kind.setdefault(_it["kind"], []).append(tuple(_p))
+                        _dim = bool(_it.get("dim"))
+                        if _dim:
+                            _ndim += 1
+                        try:
+                            _mg = float(_it.get("mag"))
+                        except Exception:
+                            _mg = 99.0
+                        _lbl_pri.append((
+                            0 if _it["kind"] in ("solar", "sat", "gnss",
+                                                 "deepsky") else 1,
+                            _mg, tuple(_p),
+                            f"{_it['name']} {self._fmt_m(_dm)}", _dim))
+                        _by_kind.setdefault(
+                            _it["kind"] + (":dim" if _dim else ""),
+                            []).append(tuple(_p))
                         _drawn_far = True
                     except Exception:
                         continue
+                _lbl_pri.sort(key=lambda e: (e[0], e[1]))
+                _lbls = [e[3] for e in _lbl_pri]
+                _pts_lbl = [e[2] for e in _lbl_pri]
+                _dim_lbl = [e[4] for e in _lbl_pri]
                 # screen-space point sprites: constant pixel size at ANY zoom —
                 # fixed-radius spheres went sub-pixel when the camera pulled back
                 for _k, _pp in _by_kind.items():
                     try:
                         self._pv_plotter.add_points(
                             np.asarray(_pp, dtype=float),
-                            color=_fc.get(_k, "#aaddff"), point_size=11,
-                            render_points_as_spheres=True, opacity=0.9,
+                            color=_fc.get(_k.split(":")[0], "#aaddff"),
+                            point_size=11, render_points_as_spheres=True,
+                            opacity=0.30 if _k.endswith(":dim") else 0.9,
                             render=False)
                     except Exception:
                         pass
                 try:
-                    _lp = [(p, l) for p, l in zip(_pts, _lbls) if l][:64]
-                    if _lp:
+                    _lp = [(p, l, d) for p, l, d in
+                           zip(_pts_lbl, _lbls, _dim_lbl) if l][:96]
+                    _lp_on = [(p, l) for p, l, d in _lp if not d]
+                    _lp_dm = [(p, l) for p, l, d in _lp if d]
+                    if _lp_on:
                         self._pv_plotter.add_point_labels(
-                            [p for p, _ in _lp],
-                            [self._pv_san(l) for _, l in _lp],
+                            [p for p, _ in _lp_on],
+                            [self._pv_san(l) for _, l in _lp_on],
                             font_size=8, text_color="white",
                             point_color=_fc.get("sat", "#7be0ff"),
                             show_points=False, render=False,
                             name="nepa_far_labels")
+                    if _lp_dm:   # below-horizon labels in a quieter colour
+                        self._pv_plotter.add_point_labels(
+                            [p for p, _ in _lp_dm],
+                            [self._pv_san(l) for _, l in _lp_dm],
+                            font_size=7, text_color="#8fa4bd",
+                            point_color=_fc.get("sat", "#7be0ff"),
+                            show_points=False, render=False,
+                            name="nepa_far_labels_dim")
+                except Exception:
+                    pass
+                # v559: powers-of-ten ruler — one faint ring per DISTANCE DECADE
+                # actually populated (horizontal plane through world centre).
+                # Absolute scale readable at a glance; log-radial placement
+                # keeps true ordering — rings are reference scaffolding, not data.
+                try:
+                    _dists = [float(i["dist_m"]) for i in _far
+                              if i.get("az_deg") is not None
+                              and float(i.get("dist_m", 0)) > 0]
+                    if _dists:
+                        _k0 = int(_mm.floor(_mm.log10(min(_dists))))
+                        _k1 = int(_mm.floor(_hi_log))
+                        _kstep = 1 if (_k1 - _k0) <= 16 else 2
+                        _th = np.linspace(0.0, 2.0 * np.pi, 72)
+                        _rpts, _rlbl = [], []
+                        for _k in range(_k0, _k1 + 1, _kstep):
+                            _r = self._far_off(10.0 ** _k, _hi_log) - _R * 0.5
+                            if _r <= 0.0:
+                                continue
+                            _rp = np.stack([
+                                _cen[0] + _r * np.cos(_th),
+                                _cen[1] + _r * np.sin(_th),
+                                np.full(72, _cen[2])], axis=1)
+                            _poly = _pv.PolyData(_rp)
+                            _poly.lines = np.hstack([[73], np.arange(72), [0]])
+                            self._pv_plotter.add_mesh(
+                                _poly, color="#3d5f80", opacity=0.16,
+                                render=False)
+                            _rpts.append(tuple(_cen + np.array([_r, 0.0, 0.0])))
+                            _rlbl.append(f"{self._fmt_m(10.0 ** _k)} =1e{_k}m")
+                        if _rpts:
+                            self._pv_plotter.add_point_labels(
+                                _rpts, _rlbl, font_size=6,
+                                text_color="#7fa8cc", show_points=False,
+                                render=False, name="nepa_far_rings")
                 except Exception:
                     pass
                 # auto-extend camera once when sensory reach grows — routed
                 # through the free-fly state so WASD keeps working coherently
-                if _fo > getattr(self, "_pv_extent", 0.0):
+                # v558b: first sight baselines (no yank); only GENUINE new
+                # reach (>8%) re-frames to the far shell.
+                _pe0 = getattr(self, "_pv_extent", 0.0)
+                if _pe0 <= 0.0:
+                    self._pv_extent = _fo
+                elif _fo > _pe0 * 1.08:
                     self._pv_extent = _fo
                     self._expand_note = 90   # ~18 s at 5 Hz — visible AUTO-EXPAND tag
                     try:
@@ -63536,13 +63724,13 @@ class World3DViewer:
                         self._pv_apply_cam()
                     except Exception:
                         pass
-                _fmax = max((float(i.get("dist_m", 0)) for i in _far), default=0.0)
                 try:
                     self._pv_plotter.add_text(
                         self._pv_san(
-                            f"VIEW {_fmode} | {len(_far)} far objects | "
-                            f"shell LOG-COMPRESSED | max true range "
-                            f"{self._fmt_m(_fmax)}"
+                            f"VIEW {_fmode} | {len(_far)} far objects"
+                            + (f" ({_ndim} below-horizon dim)" if _ndim else "")
+                            + f" | log-radial TRUE-ORDER | decade rings | "
+                              f"max {self._fmt_m(_fmax)}"
                             + ("  >> AUTO-EXPANDED"
                                if getattr(self, "_expand_note", 0) > 0 else "")),
                         position="upper_left", font_size=9, color="cyan",
@@ -63657,8 +63845,12 @@ class World3DViewer:
             # staying at VTK's default ((0,0,1)→origin) so the window rendered
             # only the rail text over a black void. Frame the content once;
             # afterwards the camera belongs to WASD/mouse (R re-frames). ──
+            # v558b: first build always frames the MEASURED FIELD (content-fit)
+            # — the field is the subject; the sky shell stays context and is
+            # reached with V / 1-5 presets. (Was far=_drawn_far: opened fully
+            # zoomed out to the shell, field a speck.)
             if not getattr(self, "_pv_framed", False):
-                self._pv_frame_home(far=_drawn_far)
+                self._pv_frame_home(far=False)
                 self._pv_apply_cam()
                 self._pv_framed = True
             try:
@@ -63677,6 +63869,15 @@ class World3DViewer:
                     name="nepa_nav_hint", render=False)
             except Exception:
                 pass
+            # v559b: re-assert the NEPA camera each rebuild until the user
+            # takes over — the very first apply can silently miss while the GL
+            # context is still being realized (window then renders a black
+            # void until any keypress re-applied it).
+            if not getattr(self, "_pv_cam_user", False):
+                try:
+                    self._pv_apply_cam()
+                except Exception:
+                    pass
             # v533: EVERY add_* above is render=False — ONE render per rebuild
             # (was ~15: pyvista add_actor defaults render=True — the live GUI
             # thread was caught blocked inside add_text→add_actor→render()).
@@ -63685,7 +63886,7 @@ class World3DViewer:
             except Exception:
                 pass
         except Exception as _ex:
-            log.debug(f"[WORLD3D] pv rebuild: {_ex}")
+            log.warning(f"[WORLD3D] pv rebuild EX: {_ex}")   # v559c dbg
 
     def _pv_rail_update(self):
         """v523: VARIABLES & DEFINITIONS rail for the GPU world — a text actor
@@ -111015,6 +111216,8 @@ class ObservedSkyEngine:
         latr = _m.radians(lat)
         sin_lat = _m.sin(latr); cos_lat = _m.cos(latr)
         visible = []
+        below = []      # v559: below-horizon catalog objects — real positions,
+                        # consumed by the 3-D world map (rendered dimmed)
         for name, ra, dec, mag, dist in self._STARS:
             H = _m.radians((lst - ra) % 360.0)
             decr = _m.radians(dec)
@@ -111023,7 +111226,18 @@ class ObservedSkyEngine:
             alt = _m.asin(sin_alt)
             cos_alt = _m.cos(alt)
             if alt <= 0:
-                continue   # below horizon → not currently visible (honest; never faked)
+                # v559: below horizon is still REAL — keep for the 3-D map
+                # (dimmed + tagged), never dropped. Azimuth stays defined;
+                # near-nadir degenerates -> az 0 (object is ~straight down).
+                _azb = (_m.degrees(_m.atan2(-_m.sin(H) * _m.cos(decr) / cos_alt,
+                    (_m.sin(decr) - sin_alt * sin_lat) / (cos_alt * cos_lat))) % 360.0
+                    if cos_alt >= 1e-9 else 0.0)
+                below.append({
+                    "name": name, "alt_deg": round(_m.degrees(alt), 2),
+                    "az_deg": round(_azb, 1), "mag": mag, "dist_ly": dist,
+                    "kind": "star", "below_horizon": True,
+                    "seen_as_of_years_ago": dist, "dist_m": dist * 9.4607e15})
+                continue
             sin_A = -_m.sin(H) * _m.cos(decr) / cos_alt
             cos_A = (_m.sin(decr) - sin_alt * sin_lat) / (cos_alt * cos_lat)
             az = _m.degrees(_m.atan2(sin_A, cos_A)) % 360.0
@@ -111040,7 +111254,17 @@ class ObservedSkyEngine:
             s_alt = max(-1.0, min(1.0, _m.sin(decr)*sin_lat + _m.cos(decr)*cos_lat*_m.cos(H)))
             alt = _m.asin(s_alt); cos_alt = _m.cos(alt)
             if alt <= 0 or cos_alt < 1e-9:
-                continue   # below horizon → not currently visible (honest; never faked)
+                if cos_alt >= 1e-9:   # v559: real below-horizon external star
+                    _azb = _m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
+                        (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
+                else:
+                    _azb = 0.0
+                below.append({
+                    "name": name, "alt_deg": round(_m.degrees(alt), 2),
+                    "az_deg": round(_azb, 1), "mag": mag, "dist_ly": dist,
+                    "kind": "star", "below_horizon": True, "external": True,
+                    "seen_as_of_years_ago": dist, "dist_m": dist * 9.4607e15})
+                continue   # not currently visible (honest; never faked)
             az = _m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
                 (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
             visible.append({
@@ -111059,6 +111283,16 @@ class ObservedSkyEngine:
                 s_alt = max(-1.0, min(1.0, _m.sin(decr)*sin_lat + _m.cos(decr)*cos_lat*_m.cos(H)))
                 alt = _m.asin(s_alt); cos_alt = _m.cos(alt)
                 if alt <= 0 or cos_alt < 1e-9:
+                    _azb = (_m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
+                        (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
+                        if cos_alt >= 1e-9 else 0.0)
+                    below.append({   # v559: real body, below horizon -> dimmed
+                        "name": name, "alt_deg": round(_m.degrees(alt), 2),
+                        "az_deg": round(_azb, 1), "mag": mag,
+                        "dist_au": round(dist_au, 4), "kind": "solar",
+                        "below_horizon": True,
+                        "light_min": round(dist_au * 8.317, 2),
+                        "dist_m": dist_au * 1.496e11})
                     continue
                 az = _m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
                     (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
@@ -111079,6 +111313,16 @@ class ObservedSkyEngine:
             s_alt = max(-1.0, min(1.0, _m.sin(decr)*sin_lat + _m.cos(decr)*cos_lat*_m.cos(H)))
             alt = _m.asin(s_alt); cos_alt = _m.cos(alt)
             if alt <= 0 or cos_alt < 1e-9:
+                _azb = (_m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
+                    (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
+                    if cos_alt >= 1e-9 else 0.0)
+                below.append({   # v559: real deep-sky object, below horizon
+                    "name": name, "alt_deg": round(_m.degrees(alt), 2),
+                    "az_deg": round(_azb, 1), "mag": mag,
+                    "dist_ly": dist_ly, "type": dstype, "kind": "deepsky",
+                    "below_horizon": True,
+                    "seen_as_of_years_ago": dist_ly,
+                    "dist_m": dist_ly * 9.4607e15})
                 continue
             az = _m.degrees(_m.atan2(-_m.sin(H)*_m.cos(decr)/cos_alt,
                 (_m.sin(decr) - s_alt*sin_lat)/(cos_alt*cos_lat))) % 360.0
@@ -111088,6 +111332,7 @@ class ObservedSkyEngine:
                 "seen_as_of_years_ago": dist_ly,   # galaxies → millions of years of look-back time
             })
         deepsky.sort(key=lambda s: s["mag"])
+        below.sort(key=lambda s: s["mag"])     # v559: brightest first
         _star_max = max((s["dist_ly"] for s in visible if s.get("dist_ly")), default=0)
         _deep_max = max((s["dist_ly"] for s in deepsky), default=0)
         out = {
@@ -111101,6 +111346,8 @@ class ObservedSkyEngine:
             "sky_n_solar": len(solar),
             "sky_deepsky": deepsky,                   # v215: galaxies/clusters/nebulae currently up
             "sky_n_deepsky": len(deepsky),
+            "sky_below": below[:400],               # v559: below-horizon catalog
+            "sky_n_below": len(below),              # (real objects, dimmed on map)
             "sky_lst_deg": round(lst, 2),
             "sky_max_lookback_ly": max(_star_max, _deep_max),   # now reaches Mly (galaxies)
             "sky_max_lookback_years": max(_star_max, _deep_max),
@@ -149464,6 +149711,8 @@ class RouterCSICapture:
         self._last_rssi_dBm: float = -70.0
         self._last_csi: np.ndarray = np.zeros(self.CSI_SUBCARRIERS, dtype=np.complex64)
         self._method_used: str = "sim"
+        # v560b: last successful real-UDP CSI read — holds the method between packets.
+        self._last_udp_ts: float = 0.0
         self._lock = threading.Lock()
         self._frame_count: int = 0
         self._slow_probe_running: bool = False
@@ -149758,9 +150007,49 @@ class RouterCSICapture:
             data, _ = self._sock_nexmon.recvfrom(8192)
             if len(data) < 22:
                 return False
+            # v560: ESP32/Espressif frames on this socket must NOT be decoded as
+            # nexmon/int16 garbage — route by content before nexmon parsing.
+            # (a) ESPectre binary stream → its own parser.
+            if len(data) >= 7 and data[:2] == self._ESPECTRE_MAGIC:
+                _ec = self._parse_espectre_stream_packet(data)
+                if _ec is None or _ec.size < 4:
+                    return False
+                with self._lock:
+                    self._last_csi = np.resize(_ec, self.CSI_SUBCARRIERS).astype(np.complex64)
+                    self._method_used = "espectre_stream"
+                return True
+            # (b) CSI_DATA CSV with a bracketed I/Q field → esp32 text parser.
+            if b"CSI_DATA" in data[:64]:
+                _txt = data.decode("ascii", errors="ignore")
+                _ec = self._parse_esp32_csi_line(_txt)
+                if _ec is None or _ec.size < 4:
+                    return False
+                _em = np.max(np.abs(_ec)) + 1e-9
+                _csi = np.resize(_ec / _em, self.CSI_SUBCARRIERS).astype(np.complex64)
+                with self._lock:
+                    self._last_csi = _csi
+                    self._method_used = "esp32_udp"
+                return True
             csi_raw, meta = self._parse_nexmon_payload(data)
             if csi_raw is None or csi_raw.size < 4:
                 # Fall back to raw int16 I/Q interpretation for non-standard streams.
+                # v560: never reinterpret TEXT payloads as int16 — a decodable
+                # line carrying a bracketed field is an esp-csi CSV variant.
+                try:
+                    _txt = data.decode("ascii")
+                    _istext = "[" in _txt and "]" in _txt
+                except Exception:
+                    _istext = False
+                if _istext:
+                    _ec = self._parse_esp32_csi_line(_txt)
+                    if _ec is None or _ec.size < 4:
+                        return False
+                    _em = np.max(np.abs(_ec)) + 1e-9
+                    _csi = np.resize(_ec / _em, self.CSI_SUBCARRIERS).astype(np.complex64)
+                    with self._lock:
+                        self._last_csi = _csi
+                        self._method_used = "esp32_udp"
+                    return True
                 payload = data[4:]
                 n_pairs = len(payload) // 4
                 if n_pairs == 0:
@@ -150236,9 +150525,17 @@ class RouterCSICapture:
             return self._last_csi.copy()
         # T0-4: try real Nexmon CSI first (format-aware parser).
         if self._read_nexmon_packet():
+            self._last_udp_ts = time.time()
             return self._last_csi.copy()
         # T0-4: ESP32 CSI_DATA frames arrive on the same UDP port.
         if self._read_esp32_packet():
+            self._last_udp_ts = time.time()
+            return self._last_csi.copy()
+        # v560b: a real UDP stream that delivered within the last 3 s is still
+        # the live method — the recv queue is simply empty this poll. Return
+        # the held real frame; do NOT let fallback reads (netsh_wlan etc.)
+        # overwrite the label + data between packets.
+        if time.time() - self._last_udp_ts < 3.0:
             return self._last_csi.copy()
         # Pass 25: SDR real capture (RTL-SDR/HackRF) — tunable multi-band incl. cell
         if self._frame_count % 10 == 0:
@@ -150273,16 +150570,31 @@ class RouterCSICapture:
 
         def _probe():
             try:
-                if self._sdr_available and self._read_sdr_iq():
-                    return
-                if self._read_ioctl_stats():
-                    return
-                if self._read_windows_netsh():
-                    return
-                if self._read_iw_station():
-                    return
-                if include_ssh:
-                    self._try_ssh_csi()
+                with self._lock:
+                    _prev_m = self._method_used
+                    _prev_c = self._last_csi
+                try:
+                    if self._sdr_available and self._read_sdr_iq():
+                        return
+                    if self._read_ioctl_stats():
+                        return
+                    if self._read_windows_netsh():
+                        return
+                    if self._read_iw_station():
+                        return
+                    if include_ssh:
+                        self._try_ssh_csi()
+                finally:
+                    # v560: probe refreshes FALLBACK sources only. If a real/raw
+                    # CSI method already captured this cycle and the probe only
+                    # produced a fallback read, restore the real label + frame —
+                    # otherwise it silently downgraded esp32_udp/nexmon_udp to
+                    # netsh_wlan ~every 10th frame (vitals_mode never flipped).
+                    _realish = self._real_methods | getattr(self, "_raw_csi_methods", set())
+                    with self._lock:
+                        if _prev_m in _realish and self._method_used not in _realish:
+                            self._method_used = _prev_m
+                            self._last_csi = _prev_c
             finally:
                 with self._lock:
                     self._slow_probe_running = False
@@ -259875,6 +260187,7 @@ class MultiAgentWirelessBCIFuser:
         # scroll machinery: wheel slides the grid; blit backgrounds recapture
         # themselves on the next composite (positions aren't in _static_sig).
         self.fig.canvas.mpl_connect('scroll_event', self._on_dash_scroll)
+        self.fig.canvas.mpl_connect('button_press_event', self._on_dash_click)
         try:
             self._scroll_track = mpatches.Rectangle(
                 (0.9915, self._view_bot), 0.006, _view_h,
@@ -260218,6 +260531,183 @@ class MultiAgentWirelessBCIFuser:
                         self._phist_off.get(_k, 0) + int(step * 6), 0, _mx))
                     return
         self._set_dash_scroll(self._scroll_pos - step * 0.10)
+
+    def _livebtn_offsets(self, key):
+        """v555: current replay offset for a dashboard panel key (0 = live)."""
+        try:
+            if key in ('3d', 'heat', 'vit', 'bci', 'diag'):
+                return int(getattr(self, '_phist_off', {}).get(key, 0) or 0)
+            if key in ('amp', 'holo', 'vox', 'comp'):
+                return int(getattr(self, '_imhist_off', {}).get(key, 0) or 0)
+            if key == 'wf':
+                return int(getattr(self, '_wf_hist_off', 0) or 0)
+            if key == 'dop':
+                return int(getattr(self, '_dop_hist_off', 0) or 0)
+        except Exception:
+            pass
+        return 0
+
+    def _livebtn_make(self, key):
+        """v555: (re)create the LIVE pill for one panel. Safe to call
+        repeatedly - a cla() on the axes destroys the Text, so _livebtn_sync
+        re-makes any pill whose artist lost its axes."""
+        try:
+            lb = getattr(self, '_livebtn', None)
+            ax = getattr(self, '_livebtn_ax', {}).get(key)
+            if lb is None or ax is None:
+                return
+            old = lb.get(key)
+            if old is not None:
+                # v555e: the '3d' pill is a figure Text (axes=None) - alive iff
+                # its figure ref survives; 2-D pills die with ax.cla().
+                _alive = (getattr(old, 'axes', None) is ax) or (
+                    key == '3d' and getattr(old, 'figure', None) is not None)
+                if _alive:
+                    return
+            _kw = dict(ha='right', va='top', fontsize=7, color='#ffd75e',
+                       fontweight='bold', family='monospace',
+                       bbox=dict(boxstyle='round,pad=0.30', fc='#10161d',
+                                 ec='#ffd75e', lw=0.7, alpha=0.92),
+                       zorder=10001, visible=False)
+            if key == '3d':
+                # v555e: Axes3D.text() requires 3-D coords - a figure Text
+                # parented to ax3d.transAxes lands at the same spot and is
+                # not owned by the axes (cla()-proof).
+                t = self.fig.text(0.972, 0.948, '\u25b6 LIVE',
+                                  transform=ax.transAxes, **_kw)
+            else:
+                t = ax.text(0.972, 0.948, '\u25b6 LIVE',
+                            transform=ax.transAxes, **_kw)
+            try:
+                t.set_cursor('pointer')
+            except Exception:
+                pass
+            dyn = getattr(self, '_dyn', None)
+            if dyn is not None:
+                dyn.append((ax, t))
+                self._dyn_groups_len = -1   # force group rebuild
+            lb[key] = t
+        except Exception:
+            pass
+
+    def _livebtn_sync(self):
+        """v555: show each panel's LIVE pill iff that panel is in replay."""
+        lb = getattr(self, '_livebtn', None)
+        if lb is None:
+            return
+        for _k in list(lb.keys()):
+            try:
+                _t = lb.get(_k)
+                _dead = (_t is None or
+                         (getattr(_t, 'axes', None) is None and
+                          not (_k == '3d' and getattr(_t, 'figure', None)
+                               is not None)))
+                if _dead:
+                    self._livebtn_make(_k)
+                    _t = lb.get(_k)
+                if _t is not None:
+                    _vis = self._livebtn_offsets(_k) > 0
+                    _t.set_visible(_vis)
+                    # v555e: transition audit - replay enter/exit is otherwise
+                    # invisible in the log; one line per state change only.
+                    _pv = getattr(self, '_livebtn_vis', None)
+                    if _pv is None:
+                        _pv = self._livebtn_vis = {}
+                    if _pv.get(_k) != _vis:
+                        _pv[_k] = _vis
+                        try:
+                            log.info('[UI] LIVE pill %s: %s',
+                                     _k, 'shown' if _vis else 'hidden')
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    def _jump_panel_live(self, key=None):
+        """v555: return replay panels to the live feed - one panel or all."""
+        try:
+            keys = [key] if key is not None else list(
+                getattr(self, '_livebtn_ax', None) or {})
+            _changed = []
+            for _k in keys:
+                if _k in ('3d', 'heat', 'vit', 'bci', 'diag'):
+                    _o = getattr(self, '_phist_off', None)
+                    if _o is not None and _o.get(_k, 0):
+                        _o[_k] = 0
+                        _changed.append(_k)
+                elif _k in ('amp', 'holo', 'vox', 'comp'):
+                    _o = getattr(self, '_imhist_off', None)
+                    if _o is not None and _o.get(_k, 0):
+                        _o[_k] = 0
+                        _changed.append(_k)
+                elif _k == 'wf':
+                    if getattr(self, '_wf_hist_off', 0):
+                        self._wf_hist_off = 0
+                        _changed.append(_k)
+                elif _k == 'dop':
+                    if getattr(self, '_dop_hist_off', 0):
+                        self._dop_hist_off = 0
+                        _changed.append(_k)
+            if _changed:
+                try:
+                    log.info('[UI] LIVE: replay cleared on %s',
+                             ','.join(str(_k) for _k in _changed))
+                except Exception:
+                    pass
+            else:
+                return
+            self._livebtn_sync()
+            try:
+                self._phist_apply()
+            except Exception:
+                pass
+            try:
+                self.fig.canvas.draw_idle()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _on_dash_click(self, event):
+        """v555: LIVE pill hit-test - click returns that panel to live;
+        double-click anywhere on a replay panel does the same."""
+        try:
+            if event is None or getattr(event, 'button', None) != 1:
+                return
+            if getattr(event, 'dblclick', False):
+                _axm = {id(a): k for k, a in
+                        getattr(self, '_livebtn_ax', {}).items()}
+                _axrp = getattr(self, '_ax_rp', None)
+                if _axrp is not None:
+                    _axm[id(_axrp)] = 'amp'
+                _axhrv = getattr(self, '_ax_hrv', None)
+                if _axhrv is not None:
+                    _axm[id(_axhrv)] = 'vit'
+                _dk = _axm.get(id(getattr(event, 'inaxes', None)))
+                if _dk:
+                    self._jump_panel_live(_dk)
+                return
+            lb = getattr(self, '_livebtn', None)
+            if not lb:
+                return
+            for _k, _t in list(lb.items()):
+                try:
+                    if _t is None or not _t.get_visible():
+                        continue
+                    _hit = _t.contains(event)[0]
+                    if not _hit:
+                        # v555b: contains() covers glyphs only - the padded
+                        # pill box is the real target; allow ~8 px slack.
+                        _bb = _t.get_window_extent()
+                        _hit = (_bb.x0 - 8 <= event.x <= _bb.x1 + 8 and
+                                _bb.y0 - 8 <= event.y <= _bb.y1 + 8)
+                    if _hit:
+                        self._jump_panel_live(_k)
+                        return
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _set_dash_scroll(self, pos):
         """v520: position the 10-row virtual grid inside the viewport and
@@ -267593,6 +268083,10 @@ class MultiAgentWirelessBCIFuser:
 
         def _static_deco(ax, title=None, xl=None, yl=None, tfs=9, lfs=7, tls=6):
             ax.set_facecolor(getattr(ax, '_nepa_face', None) or T['panel'])
+            # v557: the pre-data path leaves every 2-D panel axison=False
+            # (cla() + axis('off')); without this, ticks/labels/spines stay
+            # suppressed for the whole session - the missing X/Y values.
+            ax.set_axis_on()
             if title is not None:
                 ax.set_title(title, fontsize=tfs, color=T['accent'], fontweight='bold')
             if xl is not None:
@@ -267658,13 +268152,17 @@ class MultiAgentWirelessBCIFuser:
         pa['hm_snap'], = self.ax_heatmap.plot(range(_nb), np.zeros(_nb),
                                               color=T['accent'], lw=0.8, alpha=0.7)
         self.ax_heatmap.set_xlim(0, _nb)
+        # v556: dyn order IS the manual-blit draw order - the opaque
+        # hm_bars PolyCollection must draw BEFORE the snapshot line + PIL
+        # overlay or it paints over them every fast frame (the line only
+        # surfaced on rare full ax.draw() passes where zorder wins).
+        dyn.append((self.ax_heatmap, pa['hm_bars']))
         dyn.append((self.ax_heatmap, pa['hm_snap']))
         # v548: honest caption for degenerate/uniform subcarrier data
         pa['hm_txt'] = self._pil_text(
             self.ax_heatmap, 0.5, 0.5, '', ha='center', va='center',
             color=T['text_dim'], fontsize=7.5, visible=False)
         dyn.append((self.ax_heatmap, self._pil_overlay_artist(self.ax_heatmap)))
-        dyn.append((self.ax_heatmap, pa['hm_bars']))
 
         # ── Panel 6: vitals ──
         _static_deco(self.ax_vitals, None, None, 'bpm')
@@ -267786,6 +268284,7 @@ class MultiAgentWirelessBCIFuser:
 
         # ── Panel B: holo / AoA ──
         self.ax_img_holo.set_facecolor(T['panel_alt'])
+        self.ax_img_holo.set_axis_on()   # v557
         self.ax_img_holo.tick_params(colors=T['text_dim'], labelsize=6.0)
         pa['holo_title'] = self.ax_img_holo.set_title('Holographic Depth', fontsize=9, color=T['accent'])
         pa['holo_im'] = self.ax_img_holo.imshow(np.zeros((2, 2), dtype=np.float32), aspect='auto',
@@ -267804,6 +268303,7 @@ class MultiAgentWirelessBCIFuser:
 
         # ── Panel C: voxel axial ──
         self.ax_img_voxel.set_facecolor(T['panel'])
+        self.ax_img_voxel.set_axis_on()   # v557
         self.ax_img_voxel.tick_params(colors=T['text_dim'], labelsize=6.0)
         pa['vox_title'] = self.ax_img_voxel.set_title('Voxel Axial', fontsize=9, color=T['accent'])
         pa['vox_xl'] = self.ax_img_voxel.xaxis.label
@@ -267813,6 +268313,9 @@ class MultiAgentWirelessBCIFuser:
         pa['vox_im'] = self.ax_img_voxel.imshow(np.zeros((2, 2), dtype=np.float32), aspect='equal',
                                                 cmap='plasma', origin='lower', interpolation='bilinear',
                                                 vmin=0.0, vmax=1.0)
+        # v556: same dyn-order fix - the base image must be appended FIRST
+        # or every fast-frame draw paints it over the ellipses/rings below.
+        dyn += [(self.ax_img_voxel, pa['vox_im']), (self.ax_img_voxel, pa['vox_title'])]
         pa['vox_ell'] = []; pa['vox_ellbl'] = []
         for bi in range(4):
             col = ['#ff3355', '#33ddff', '#ffdd33', '#aa66ff'][bi]
@@ -267832,8 +268335,7 @@ class MultiAgentWirelessBCIFuser:
         pa['vox_rings'] = _VoxRingColl([], linewidths=0.8, alpha=0.5, visible=False)
         self.ax_img_voxel.add_collection(pa['vox_rings'])
         dyn.append((self.ax_img_voxel, pa['vox_rings']))
-        dyn += [(self.ax_img_voxel, pa['vox_im']), (self.ax_img_voxel, pa['vox_title']),
-                (self.ax_img_voxel, pa['vox_rx']), (self.ax_img_voxel, pa['vox_gt'])]
+        dyn += [(self.ax_img_voxel, pa['vox_rx']), (self.ax_img_voxel, pa['vox_gt'])]
         pa['vox_txt'] = self._pil_text(self.ax_img_voxel, 0.5, 0.5, '',
             ha='center', va='center', color=T['text_dim'], fontsize=8,
             visible=False)
@@ -267885,7 +268387,27 @@ class MultiAgentWirelessBCIFuser:
 
         self._pa = pa
         self._dyn = dyn
+        # v556: a cla()+rebuild produces the SAME len(dyn) - the cached
+        # _dyn_groups would keep referencing dead artist objects. Force a
+        # group rebuild so the composite never draws removed artists.
+        self._dyn_groups = None
+        self._dyn_groups_len = -1
         self._pa_ready = True
+
+        # v555: LIVE pill - one clickable return-to-live button per
+        # replay-capable panel. Appended AFTER the rep_* overlays in dyn
+        # order so it composites on top of a baked snapshot;
+        # _livebtn_sync shows it only while that panel is in replay.
+        self._livebtn = {}
+        self._livebtn_ax = {'3d': self.ax3d, 'heat': self.ax_heatmap,
+                            'vit': self.ax_vitals, 'bci': self.ax_bci,
+                            'diag': self.ax_diag, 'amp': self.ax_img_amp,
+                            'holo': self.ax_img_holo,
+                            'vox': self.ax_img_voxel,
+                            'comp': self.ax_img_comp, 'wf': self.ax2d,
+                            'dop': self.ax_doppler}
+        for _lk in self._livebtn_ax:
+            self._livebtn_make(_lk)
 
     def _imshow_fit(self, ax, shape2d, origin='lower'):
         """Persistent-imshow companion: imshow() sets axes limits on creation, but
@@ -267990,6 +268512,9 @@ class MultiAgentWirelessBCIFuser:
             s.append(round(float(self.ax_vitals.get_ylim()[1]) / 10.0, 1))
             s.append(round(float(self.ax_vitals.get_xlim()[1]) / 20.0, 1))
             s.append(round(float(self._ax_hrv.get_ylim()[1]) / 20.0, 1) if getattr(self, '_ax_hrv', None) is not None else 0)
+            # v557b: heatmap's snapped y-ceiling drives its y-tick labels;
+            # a change must recapture the frozen bg or stale ticks persist.
+            s.append(getattr(self, '_hm_ylim', 0.0))
         except Exception:
             pass
         p = self.psych_profile
@@ -268339,6 +268864,12 @@ class MultiAgentWirelessBCIFuser:
                     _rep3 = getattr(self, '_pa', {}).get('rep_3d')
                     if _rep3 is not None and _rep3.get_visible():
                         _rep3.draw(renderer)
+                        try:
+                            _lb3 = getattr(self, '_livebtn', {}).get('3d')
+                            if _lb3 is not None and _lb3.get_visible():
+                                _lb3.draw(renderer)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
             except Exception:
@@ -268353,7 +268884,11 @@ class MultiAgentWirelessBCIFuser:
                 _phm = getattr(self, '_phist_ax', None)
                 if _phm and time.time() >= getattr(self, '_phist_next', 0.0):
                     self._phist_next = time.time() + 2.0
-                    if not any(getattr(self, '_phist_off', {}).values()):
+                    # v555: record continuously - replay offsets index from
+                    # the newest entry, so the ring must keep growing while a
+                    # panel replays; the old gate froze ring timestamps and
+                    # produced runaway '-885s of "885s"' banners.
+                    if True:
                         import io as _pio
                         from PIL import Image as _PIM
                         _now_ph = time.time()
@@ -268367,7 +268902,7 @@ class MultiAgentWirelessBCIFuser:
                                      max(1, _pim.height // 2)),
                                     _PIM.BILINEAR)
                                 _bio = _pio.BytesIO()
-                                _pim.save(_bio, 'JPEG', quality=55)
+                                _pim.save(_bio, 'JPEG', quality=72)  # v555d: sharper replay snapshots
                                 self._phist[_pk].append((_now_ph, _bio.getvalue()))
                             except Exception:
                                 pass
@@ -268723,24 +269258,43 @@ class MultiAgentWirelessBCIFuser:
         group, so it covers every live artist during replay."""
         phist = getattr(self, '_phist', None)
         pa = getattr(self, '_pa', None)
+        try:
+            self._livebtn_sync()
+        except Exception:
+            pass
         if not phist or not pa:
             return
         off = getattr(self, '_phist_off', {})
+        # v555: decode cache - the JPEG + baked banner only re-render when
+        # the displayed frame, its age-second, or the ring span changes.
+        # Previously every frame re-decoded + set_data -> the axes signature
+        # churned -> full re-composite per frame (visible flicker).
+        _rc = getattr(self, '_phist_rendered', None)
+        if _rc is None:
+            _rc = self._phist_rendered = {}
         for _k, _dq in phist.items():
             im = pa.get('rep_' + _k)
             if im is None:
                 continue
             o = int(off.get(_k, 0))
             if o <= 0 or len(_dq) == 0:
+                _rc.pop(_k, None)
                 if im.get_visible():
                     im.set_visible(False)
                     if _k == '3d':
+                        # v555c: nudge the live 3D scene only on the
+                        # replay->live transition (was also fired ~1 Hz
+                        # under the overlay during replay - wasted GPU).
                         self._3d_frames = 999
                         self._3d_worker_due = True
                 continue
             o = min(o, len(_dq) - 1)
             off[_k] = o
             ts, jpg = _dq[-1 - o]
+            _nowp = time.time()
+            _ck = (o, ts, int(_nowp - ts), int(_nowp - _dq[0][0]))
+            if _rc.get(_k) == _ck:
+                continue
             try:
                 import io as _pio
                 from PIL import Image as _PIM, ImageDraw as _PDr, ImageFont as _PF
@@ -268748,7 +269302,7 @@ class MultiAgentWirelessBCIFuser:
                 dr = _PDr.Draw(pim)
                 span = max(0.0, time.time() - _dq[0][0])
                 label = (f"<< REPLAY -{time.time() - ts:.0f}s of {span:.0f}s"
-                         f"  [wheel fwd=live]")
+                         f"  [wheel fwd - LIVE pill resumes]")
                 try:
                     fnt = _PF.load_default(14)
                 except Exception:
@@ -268759,11 +269313,7 @@ class MultiAgentWirelessBCIFuser:
                 im.set_data(np.asarray(pim))
                 if not im.get_visible():
                     im.set_visible(True)
-                if _k == '3d':
-                    # ax3d redraws every 30 frames / on version bump — nudge so
-                    # replay steps repaint immediately instead of stuttering
-                    self._3d_frames = 999
-                    self._3d_worker_due = True
+                _rc[_k] = _ck
             except Exception:
                 pass
 
@@ -268848,7 +269398,7 @@ class MultiAgentWirelessBCIFuser:
             if _wsx is not None:
                 if _woff > 0:
                     _wsx.set_text('\u25C4 history: frames %d\u2013%d of %d'
-                                  '  (wheel fwd=live)' % (_wb, _we - 1, _nall))
+                                  '  (wheel fwd - LIVE pill resumes)' % (_wb, _we - 1, _nall))
                     _wsx.set_visible(True)
                 elif _nall > 120:
                     _wsx.set_text('%d-frame history \u00b7 wheel scrolls back'
@@ -268964,7 +269514,8 @@ class MultiAgentWirelessBCIFuser:
                     if _doff > 0:
                         pa['dop_title'].set_text(
                             'REAL RSSI spectrogram  \u25C4 -%.0fs of %.0fs  '
-                            '[wheel fwd=live]' % (float(-_x1), _t_tot))
+                            '[wheel fwd - LIVE pill resumes]' % (float(-_x1), _t_tot))
+                        pa['dop_txt'].set_visible(False)
                     else:
                         pa['dop_title'].set_text(
                             'REAL RSSI motion spectrogram — %.0f s history '
@@ -269161,7 +269712,7 @@ class MultiAgentWirelessBCIFuser:
                 _txt[4].set_position((0.08, 0.28)); _txt[4].set_text(f"Link {_lvl:.0f} dBm   APs seen: {_aps}")
                 _txt[4].set_color(NEPA_THEME['text']); _txt[4].set_fontsize(8)
                 _txt[4].set_ha('left'); _txt[4].set_va('center'); _txt[4].set_visible(True)
-                _txt[5].set_position((0.08, 0.13)); _txt[5].set_text("Heartbeat: needs CSI/radar (sub-mm motion < RSSI res)")
+                _txt[5].set_position((0.08, 0.13)); _txt[5].set_text("Heartbeat/pose: needs CSI/radar (sub-mm < RSSI res) — attach ESP32-CSI \u2192 UDP :5500/:6969")
                 _txt[5].set_color(NEPA_THEME['warning']); _txt[5].set_fontsize(7.5)
                 _txt[5].set_ha('left'); _txt[5].set_va('center'); _txt[5].set_visible(True)
                 pa['vit_title'].set_text('Vitals — RSSI device-free [REAL] + HR needs CSI')
@@ -269470,7 +270021,7 @@ NEPA — REAL-DATA ONLY. No fabricated vitals/pose/BCI. Humanitarian sensing."""
             pa['amp_im'].set_data(_imramp)
             self._imshow_fit(self.ax_img_amp, _imramp.shape[:2])
             (pa['rp_line'].set_visible(False) if pa.get('rp_line') is not None else None)
-            pa['amp_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd=live]'
+            pa['amp_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd - LIVE pill resumes]'
                              % (_nowamp - _tramp, _nowamp - _hamp[0][0]))
             pa['amp_title'].set_color(NEPA_THEME['warning'])
             pa['amp_txt'].set_visible(False)
@@ -269513,8 +270064,7 @@ NEPA — REAL-DATA ONLY. No fabricated vitals/pose/BCI. Humanitarian sensing."""
             _trholo, _imrholo = _hholo[-1 - _offholo]
             pa['holo_im'].set_data(_imrholo)
             self._imshow_fit(self.ax_img_holo, _imrholo.shape[:2])
-            pass
-            pa['holo_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd=live]'
+            pa['holo_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd - LIVE pill resumes]'
                              % (_nowholo - _trholo, _nowholo - _hholo[0][0]))
             pa['holo_title'].set_color(NEPA_THEME['warning'])
             pa['holo_txt'].set_visible(False)
@@ -269607,7 +270157,7 @@ NEPA — REAL-DATA ONLY. No fabricated vitals/pose/BCI. Humanitarian sensing."""
             self._imshow_fit(self.ax_img_voxel, _imrvox.shape[:2])
             [a.set_visible(False) for a in (pa['vox_ell'] + pa['vox_ellbl'] + [pa['vox_rings']])]
             pa['vox_rx'].set_visible(False); pa['vox_gt'].set_visible(False)
-            pa['vox_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd=live]'
+            pa['vox_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd - LIVE pill resumes]'
                              % (_nowvox - _trvox, _nowvox - _hvox[0][0]))
             pa['vox_title'].set_color(NEPA_THEME['warning'])
             pa['vox_txt'].set_visible(False)
@@ -269654,8 +270204,7 @@ NEPA — REAL-DATA ONLY. No fabricated vitals/pose/BCI. Humanitarian sensing."""
             _trcomp, _imrcomp = _hcomp[-1 - _offcomp]
             pa['comp_im'].set_data(_imrcomp)
             self._imshow_fit(self.ax_img_comp, _imrcomp.shape[:2])
-            pass
-            pa['comp_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd=live]'
+            pa['comp_title'].set_text('\u25C4 REPLAY -%.0fs of %.0fs  [wheel fwd - LIVE pill resumes]'
                              % (_nowcomp - _trcomp, _nowcomp - _hcomp[0][0]))
             pa['comp_title'].set_color(NEPA_THEME['warning'])
             pa['comp_txt'].set_visible(False)
