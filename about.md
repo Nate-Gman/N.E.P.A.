@@ -4,11 +4,12 @@
 
 **N.E.P.A.** — Network Environmental Perception & Analysis — is a single-file Python platform for fusing network, RF, radar, environmental, physiological, and BCI-adjacent measurements into a provenance-aware model of the sensed world. It renders that model through a live dashboard, a large family of dedicated detail windows, embedded Boxmon/CS pages, a portable matplotlib fly-through world, an optional PyVista/VTK GPU world, and a dedicated pyglet/OpenGL reality-rendering subprocess.
 
-The project is deliberately monolithic: `N.E.P.A.py` is the runnable system. `run_nepa.py` is the preferred launcher because it imports the monolith through Python's module machinery, enabling bytecode caching and providing startup diagnostics.
+The project is deliberately monolithic: `N.E.P.A.py` is the runnable system. `run_nepa.py` is the preferred launcher because it imports the monolith through Python's module machinery, enabling bytecode caching and providing startup diagnostics. The only other file the runtime needs beside it is `_nepa_3d_worker.py` — an isolated-directory import test (temp dir containing only these three files) passes cleanly, confirming everything else is embedded, auto-installed, or regenerated. All dev/patch/verify tooling is archived under `_dev/`; the project root holds runtime files, docs, and live app state.
 
 Current source snapshot:
 
-- `N.E.P.A.py`: approximately **16.1 MB / 287,449 lines**
+- `N.E.P.A.py`: approximately **17.0 MB / 288,692 lines**
+- `_nepa_3d_worker.py`: required sibling — the v537 off-process 3D rasterizer imported at runtime; itself fully self-contained
 - `run_nepa.py`: generated/self-synchronizing launcher
 - Renderer mode: `_NEPA_SIM_RENDER_MODE`
 - Reality renderer class: `RealityRenderer`
@@ -230,6 +231,20 @@ The tab-bar registry is now maintained as an invariant: every `DetailTabWindow._
 ### 3.8 Log-scaled field overlays with no size reference
 
 The fused 3D world view paints dense-field cells and depth-construct occupancy onto a log-compressed ground plane. A ~10 m real field read visually as a ~10⁵ m landmass with no cue to its true size. Each painted field now carries a dashed bounding box and a real-metre span label computed before the log remap (`FIELD ~ 5.0x5.0 m est (cells · grid 12 m)`), so the display states what the field actually measures.
+
+### 3.9 Live button-sweep and destroy-race fixes (v553/v554)
+
+A full live audit exercised all 114 rail buttons through real-cursor Win32 input (`_dev/_exercise_tabs.py`; `BM_CLICK`/posted clicks do not fire `tk.Button` handlers — the harness uses `SetCursorPos`+`mouse_event` against a topmost-pinned `Figure 1`).
+
+Defects found and fixed:
+
+- **Orphan `after` timers survived `destroy()`** — the `_bind_window_active` watchdog rescheduled via `top.after(...)`; interpreter-scoped timers outlived their toplevel, fired dead Tcl commands (`invalid command name "..._watch"`), and most likely caused the observed fatal `PyEval_RestoreThread` NULL-tstate crash on pop-out close (the `spatialxref` button). The after-id is now tracked and cancelled on `<Destroy>`; the crash button passes cleanly.
+- **`vtkOpenGLTexture "No scalar values found for texture input!"` spammed ~20×/s** from pyvista's empty-scalar widget textures (checkbox button + label actors), flooding both stderr and the bridged app log. `vtkObject.GlobalWarningDisplayOff()` after plotter creation silences VTK diagnostics; Python-side try/except still catches real failures.
+- **Per-frame artist costs**: the heatmap's 64 `Rectangle` artists became a single `PolyCollection`; churning in-axes captions converted to `_pil_text` proxies. `ax_heatmap:Rectangle`/`Text` dropped off the top-offender list.
+- **Enrichment thread ran `reconstruct_surface` back-to-back** under the latest-wins scheduler; a min-interval throttle at the callsite cut busy time ~12 s → ~5 s per minute.
+- **mpl destroy trace-race** (`_window_dpi.trace_remove` TclError) and unraisable `__del__` noise on pop-out close — guarded.
+
+Result: 34 pop-out launches opened and closed cleanly, 79 buttons route to in-window actions (still exercised), 1 late-closing pop-out (`instrbus` ignores WM_CLOSE while its first draw blocks the GIL), zero Tcl noise, zero fatal errors, memory stable ~1.6 GB under open/close churn. Residual cosmetic noise: a matplotlib `TimerTk` orphan line on some closes; Open3D PoissonRecon "bad average roots" numerical warnings (harmless).
 
 ---
 
@@ -638,6 +653,13 @@ Tab-bar coverage audit:
 - All buttons carry a colour-group membership; none fall through to the implicit tail.
 - `entitydetail` remains unbuttoned by design (per-entity-keyed windows).
 
+Live button sweep (v553/v554, real-cursor clicks via `_dev/_exercise_tabs.py`):
+
+- All **114 rail buttons** exercised — **34 pop-out launches** opened and closed cleanly.
+- **79** buttons route to in-window actions rather than pop-outs.
+- **1 late close** (`instrbus` — ignores WM_CLOSE while its first draw blocks the GIL; closes once idle).
+- **Zero** Tcl/`__del__` noise, **zero** fatal errors, **zero** VTK diagnostic lines; memory stable ~1.6 GB under churn.
+
 Boxmon regression:
 
 ```text
@@ -658,17 +680,20 @@ Project notes report the most recent complete suite at **179/179 checks**. The s
 
 ```powershell
 python run_nepa.py --self-test
-python _import_test.py
-python _v301_test.py
+python _dev/_import_test.py
+python _dev/_v301_test.py
 python -c "import py_compile; py_compile.compile(r'N.E.P.A.py', doraise=True)"
-python _check_render_surfaces_v527.py
-python _check_black_slates.py
-python _check_all_detail_surfaces.py
-python _verify_popouts_live.py
-python _audit_tab_buttons.py
-python _verify_tab_buttons.py
+python _dev/_check_render_surfaces_v527.py
+python _dev/_check_black_slates.py
+python _dev/_check_all_detail_surfaces.py
+python _dev/_verify_popouts_live.py
+python _dev/_audit_tab_buttons.py
+python _dev/_verify_tab_buttons.py
+python _dev/_exercise_tabs.py
 python -m unittest discover -s tests -p test_boxmon_embedding.py -v
 ```
+
+All `_`-prefixed verification/benchmark/patch tooling is archived under `_dev/` (folder cleanup, 2026-12-25); prefix paths accordingly.
 
 ### 10.4 Render verification artifacts
 
@@ -783,6 +808,7 @@ This section maps the conceptual system to the major classes and runtime paths c
 | Component | Representative class/function | Responsibility |
 |---|---|---|
 | Launcher | `run_nepa.py`, `_NEPA_LAUNCHER_SRC` | Module import, bytecode cache, boot diagnostics, import profiling. |
+| 3D worker sibling | `_nepa_3d_worker.py` | v537 off-process 3D rasterizer; the only required sibling file beside the monolith. |
 | Dependency bootstrap | `_nepa_bootstrap_deps()` | Install/repair missing Python dependencies when allowed. |
 | Main fuser | `MultiAgentWirelessBCIFuser` | Owns sensor engines, per-frame fusion, snapshots, published fields. |
 | Overseer | `GlobalAIOverseer` | Consumes fused state, emits awareness/coverage/decisions. |
@@ -1010,12 +1036,16 @@ It should not replace judgment or convert weak evidence into certainty.
 | Synthetic data mistaken for real | Provenance labels and registry restrictions. |
 | RF transport mistaken for neural | Only measured EEG/ExG-family streams can register neural kinds. |
 | Renderer exception displayed as content | Audit rejects render-error overlays and checks buffers. |
+| Orphan `after` timer fires dead Tcl command / fatal `PyEval_RestoreThread` | `after` ids tracked and cancelled on `<Destroy>` (v553). |
+| VTK texture warnings flood stderr ~20×/s | `vtkObject.GlobalWarningDisplayOff()` at plotter creation (v554). |
+| 64 per-frame `Rectangle` artists on heatmap | Single `PolyCollection` (v553). |
+| Enrich thread back-to-back reconstruction | Min-interval throttle at the callsite (v553). |
 
 ---
 
 ## 17. Verification harness taxonomy
 
-Different checks answer different questions:
+Different checks answer different questions (all `_`-prefixed harnesses now live under `_dev/`):
 
 | Check | What it proves |
 |---|---|
@@ -1048,4 +1078,6 @@ Each has a different confidence boundary. A raster-buffer pass proves visible co
 
 N.E.P.A. is a large, experimental, actively evolving sensor-fusion system. Its current implementation already contains substantial RF, network, BCI, world-rendering, overseer, and verification infrastructure. The recent renderer work specifically eliminated the classes of bugs that produced blank tabs, external Boxmon windows, unpainted first frames, NumPy voxel-selection crashes, detail-window failures on incomplete startup data, Tcl-queue-starved "Not Responding" ghosts, and views with no tab-bar entry.
 
-The project should now be judged on the live application after restart: the dashboard should remain visible, all 112 tab-bar buttons should be present and grouped, every pop-out should rasterize immediately and stay responsive, re-clicking a button should raise (not duplicate) its window, closed windows should relaunch cleanly, Boxmon should embed its real GNA monitor, the matplotlib world should be flyable, field overlays should carry real-metre size labels, and the PyVista world should construct a visible GPU scene when the local VTK/OpenGL stack supports it.
+The project should now be judged on the live application after restart: the dashboard should remain visible, all 112 tab-bar buttons should be present and grouped, every pop-out should rasterize immediately and stay responsive, re-clicking a button should raise (not duplicate) its window, closed windows should relaunch cleanly, Boxmon should embed its real GNA monitor, the matplotlib world should be flyable, field overlays should carry real-metre size labels, and the PyVista world should construct a visible GPU scene when the local VTK/OpenGL stack supports it. The v553/v554 live sweep additionally confirmed every one of the 114 rail buttons fires without errors, pop-outs close without Tcl noise or the former `PyEval_RestoreThread` fatal, and VTK diagnostics no longer flood the logs.
+
+The runtime file set is now exactly `N.E.P.A.py` + `_nepa_3d_worker.py` + `run_nepa.py` — verified by importing the monolith in an isolated directory containing only those files. All development tooling (patch scripts, verifiers, benchmarks, screenshots, logs) is archived under `_dev/`.

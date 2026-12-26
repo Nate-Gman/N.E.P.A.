@@ -10,8 +10,9 @@
 | Property | Current state |
 |---|---|
 | Executable | `N.E.P.A.py` |
+| Runtime sibling | `_nepa_3d_worker.py` (v537 off-process 3D rasterizer — the one file that must sit beside the monolith) |
 | Recommended launcher | `python run_nepa.py` |
-| Current size | ~16.1 MB / ~287,449 lines |
+| Current size | ~17.0 MB / ~288,692 lines |
 | Language/runtime | Python 3.12+ |
 | Main UI | Matplotlib/Tk dashboard with native navigation, enlarged scrollable workspace, outer Notebook tabs, a colour-grouped 112-button tab rail covering every view, and dedicated pop-out windows |
 | Embedded Boxmon | `Boxmon — Full Monitor` tab embeds the GNA Tracer process/window when launched from N.E.P.A. |
@@ -19,7 +20,8 @@
 | 3D viewers | matplotlib fly-through world, instrument mesh viewer, fused/detail world views, and optional PyVista/VTK GPU world |
 | Reality renderer | Purpose-built pyglet/OpenGL renderer at the end of `N.E.P.A.py`, launched as `--sim-render`; the old verbatim Simulation.py blob has been excised |
 | BCI | Unified BCI-connection registry, EEG/LSL/BrainFlow paths, RF-derived physiological and behavioral proxies, band analysis, motor-intent estimation, and dedicated BCI views |
-| Verification | Current project notes report 179/179 self-test checks; 111/111 detail render surfaces clean; 113/113 pop-out windows verified responsive in real OS windows through the actual button path (launch, raise-on-reclick, relaunch-after-close); 112/112 tab-bar buttons wired to launchable views |
+| Verification | Current project notes report 179/179 self-test checks; 111/111 detail render surfaces clean; 113/113 pop-out windows verified responsive in real OS windows through the actual button path (launch, raise-on-reclick, relaunch-after-close); 112/112 tab-bar buttons wired to launchable views; v553 live sweep exercised all 114 rail buttons — 34 pop-out launches clean, zero crashes, zero Tcl noise |
+| Folder layout | Runtime = `N.E.P.A.py` + `_nepa_3d_worker.py` + `run_nepa.py`; all dev/patch/verify tooling archived under `_dev/` |
 | Honesty model | `REAL`, `MEASURED`, `INFERRED`, `ESTIMATED`, `SIMULATED`, `PROXY`, `SYNTHESIZED`, `PREDICTED`, `REWIND`, `PENETRATION-LIMITED`, `UNAVAILABLE` |
 | Goal | Build the closest physically honest, navigable, measured reconstruction of the sensed world and use an AI overseer for humanitarian situational awareness |
 
@@ -672,16 +674,21 @@ python run_nepa.py --profile
 python run_nepa.py --no-profile
 python run_nepa.py --sim-render nepa_reality_map.json
 python -c "import py_compile; py_compile.compile(r'N.E.P.A.py', doraise=True)"
-python _import_test.py
-python _v301_test.py
-python _check_render_surfaces_v527.py
-python _check_black_slates.py
-python _check_all_detail_surfaces.py
-python _verify_popouts_live.py            # real-window sweep through the button path
-python _audit_tab_buttons.py             # tab-bar coverage vs launchable kinds
-python _verify_tab_buttons.py            # executes the real tab-bar block, fires callbacks
+python _dev/_import_test.py
+python _dev/_v301_test.py
+python _dev/_check_render_surfaces_v527.py
+python _dev/_check_black_slates.py
+python _dev/_check_all_detail_surfaces.py
+python _dev/_verify_popouts_live.py            # real-window sweep through the button path
+python _dev/_audit_tab_buttons.py             # tab-bar coverage vs launchable kinds
+python _dev/_verify_tab_buttons.py            # executes the real tab-bar block, fires callbacks
+python _dev/_exercise_tabs.py                 # Win32 click sweep of every rail button
 python -m unittest discover -s tests -p test_boxmon_embedding.py -v
 ```
+
+> All `_`-prefixed tooling (patch scripts, verifiers, benchmarks, screenshot
+> artifacts, logs) lives under `_dev/` after the 2026-12-25 folder cleanup;
+> the root holds runtime files, docs, and live app state only.
 
 ### Environment controls
 
@@ -709,6 +716,7 @@ python -m unittest discover -s tests -p test_boxmon_embedding.py -v
 - Broad dedicated detail audit covered **111 surfaces**; the last `signal` failure was fixed and revalidated.
 - Live pop-out sweep through the real button path: **113/113 windows healthy** — launch, content, and `IsHungAppWindow`-clean, including raise-on-reclick and relaunch-after-close.
 - Tab-bar button audit: **112/112 buttons wired to launchable views** (only the intentionally dynamic per-entity `entitydetail` is unbuttoned).
+- **v553/v554 live sweep** (`_dev/_exercise_tabs.py`, real-cursor clicks): all 114 rail buttons exercised — **34 pop-out launches opened and closed cleanly**, 79 buttons route to in-window actions, zero Tcl/`__del__` noise, zero fatal errors (the `PyEval_RestoreThread` destroy-race crash on `spatialxref` is fixed); VTK texture spam eliminated.
 - Boxmon embedding test suite: **20/20 passed**.
 - Current project notes report **179/179 self-test checks** on the latest full suite.
 
@@ -728,12 +736,12 @@ python -m unittest discover -s tests -p test_boxmon_embedding.py -v
 
 Depending on the check run, the repository may produce:
 
-- `_v527_telemetry.png`
-- `_v527_depthconstruct.png`
-- `_v527_mesh.png`
-- `_v527_world.png`
-- `_v525_dashboard_verify.png`
-- `_boxmon_tab_verify.png`
+- `_dev/_v527_telemetry.png`
+- `_dev/_v527_depthconstruct.png`
+- `_dev/_v527_mesh.png`
+- `_dev/_v527_world.png`
+- `_dev/_v525_dashboard_verify.png`
+- `_dev/_boxmon_tab_verify.png`
 - `nepa_reality_map.json`
 - `nepa_boxmon_session.log`
 
@@ -864,7 +872,7 @@ Real sensors. In approximate order of impact:
 
 ### What file actually runs?
 
-`N.E.P.A.py` is the monolith. `run_nepa.py` is the preferred launcher because it uses the Python module/bytecode-cache path and gives a better startup experience.
+`N.E.P.A.py` is the monolith. `run_nepa.py` is the preferred launcher because it uses the Python module/bytecode-cache path and gives a better startup experience. `_nepa_3d_worker.py` must sit beside the monolith — it is the v537 off-process 3D rasterizer imported at runtime; it is itself self-contained. Everything else the program needs is either embedded in the monolith, auto-installed by the dependency bootstrap, or regenerated on launch — verified by an isolated-directory import test containing only these three files.
 
 ---
 
